@@ -1,5 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
+
+import 'package:http/http.dart';
 
 import '../../event_emitter.dart';
 import '../base_event.dart';
@@ -67,6 +70,9 @@ class SessionData implements JsonEncodable {
 // ignore: constant_identifier_names
 const SESSION_DATA = 'session_data';
 class SBCloudAppender implements BaseAppender {
+  // After a failed upload the timer's wait doubles from maxTime up to this, as in the JS SDKs.
+  static const _failureMaxSeconds = 300;
+
   var maxTime = 4;
   var _flushSeverity = Severity.Verbose;
   var _flushSize = 1000;
@@ -74,7 +80,7 @@ class SBCloudAppender implements BaseAppender {
 
   var _flushQueue = <BaseLog>[];
   Timer? timer;
-  var _hasLog = false;
+  var _failures = 0;
   // appstatesubsicription
   // var appStateSubscription;
   // eventlistener
@@ -88,6 +94,8 @@ class SBCloudAppender implements BaseAppender {
     
     // add event listener for user change
     EventEmitter().on(EventType.userChange, _userChangeController);
+    // What an earlier run, or the appender of the login before this one, left in storage goes up on the timer.
+    if (Storage().getListSize(SESSION_DATA) > 0) _createTimer();
 
     InnerLog().i('SBCloudAppender created');
   }  
@@ -174,36 +182,56 @@ class SBCloudAppender implements BaseAppender {
       timer = null;
     }
 
-    // while nothing can be sent the saved logs stay untouched (loadSessionData would empty the storage)
-    if (SessionManager().token == null || SessionManager().stopped) return;
+    // while nothing can be sent the saved logs stay untouched
+    final token = SessionManager().token;
+    if (token == null) return;
+    if (SessionManager().stopped) {
+      // What a failed upload left in storage is tried again once the server takes requests.
+      if (_failures > 0) _createTimer();
+      return;
+    }
 
-    final batch = Storage().getList(SESSION_DATA);
-    final sessionsData = loadSessionData();
+    final batch = Storage().getList(SESSION_DATA) ?? [];
+    Storage().remove(SESSION_DATA);
+    final loginTime = SessionManager().loginObj?.toJson()['time'];
+    for (final row in batch) {
+      // Saved before its token came, a row is under this session's login, and uploaded with it would become a session of its own.
+      if (row['type'] != DataType.login.name || row['data']['time'] != loginTime) continue;
+      row['type'] = DataType.token.name;
+      row['data'] = token;
+    }
+    final sessionsData = loadSessionData(batch);
 
     if (sessionsData.isEmpty) return;
 
     final json = sessionsData.map((e) => e.toJson()).toList();
     final data = jsonEncode(json);
 
-    final resp = await ConnectionClient.request('sessions/uploadSavedData', data, HttpMethod.post);
-    if (ConnectionClient.isOk(resp)) {
-      InnerLog().d('got ok of upload ${resp.body}');
-
-    } else if (SessionManager().stopped) {
-      // a refused or busy answer must not lose the batch: it goes back in front of what was saved meanwhile
-      Storage().setList(SESSION_DATA, [...batch!, ...?Storage().getList(SESSION_DATA)]);
-    } else {
-      InnerLog().e('failed upload ${resp.body}');
+    Response? resp;
+    try {
+      resp = await ConnectionClient.request('sessions/uploadSavedData', data, HttpMethod.post);
+    } catch (e) {
+      InnerLog().e('no answer to the upload: $e');
     }
+
+    if (resp != null && ConnectionClient.isOk(resp)) {
+      _failures = 0;
+      InnerLog().d('got ok of upload ${resp.body}');
+      return;
+    }
+    // the pause or back-off line already says what the server answered
+    if (resp != null && !SessionManager().stopped) InnerLog().e('failed upload ${resp.statusCode} ${resp.body}');
+    // Any other refusal would be the same the next time, so the batch is dropped, as before.
+    if (resp != null && resp.statusCode < 500 && resp.statusCode != 429 && !SessionManager().stopped && SessionManager().token != null) return;
+
+    // No answer, a busy or failing server, a pause or a lost token: the batch was not taken, so it goes back in front of what was saved since.
+    _failures++;
+    Storage().setList(SESSION_DATA, [...batch, ...?Storage().getList(SESSION_DATA)]);
+    _createTimer();
   }
 
-  List<SessionData> loadSessionData() { // should be private but for testing it is public
+  List<SessionData> loadSessionData(List<Json> storageData) { // should be private but for testing it is public
     InnerLog().d('entered load session data');
-    final storageData = Storage().getList(SESSION_DATA);
-    Storage().remove(SESSION_DATA);
-    _hasLog = false;
-    if (storageData == null || storageData.isEmpty) return [];
-
     final List<SessionData> sessionsData = [];
     SessionData? sessionData;
     InnerLog().d('dataType values: ${DataType.values}');
@@ -241,28 +269,19 @@ class SBCloudAppender implements BaseAppender {
 
   void saveToStorage(dynamic data) { // should be private but for testing it is public
     InnerLog().d('entered save to storage');
-    final storageDataSize = Storage().getListSize(SESSION_DATA);
-
+    var storageData = Storage().getList(SESSION_DATA) ?? [];
 
     // first delete all if there are more than maxLogSize
-    // var storageData = Storage().getList(SESSION_DATA);
-    if (storageDataSize > _maxLogSize) {
-      Storage().remove(SESSION_DATA);
-    
-    }
+    if (storageData.length > _maxLogSize) storageData = [];
 
-    final storageData = <Json>[];
-    
-    if (!_hasLog) {
-      _hasLog = true;
-      final token = SessionManager().token;
-      if (token != null) { 
-        storageData.add(StorageData(type: DataType.token, data: token).toJson()); 
-      }
-      else if (SessionManager().loginObj != null) {
-        final login = SessionManager().loginObj;
-        if (login != null) storageData.add(StorageData(type: DataType.login, data: login.toJson()).toJson());
-      }
+    // Storage is shared by the appender of every login, so what its last rows are under is read from it, not remembered.
+    final last = storageData.lastWhere((row) => row['type'] == DataType.token.name || row['type'] == DataType.login.name, orElse: () => {});
+    final token = SessionManager().token;
+    final login = SessionManager().loginObj?.toJson();
+    if (token != null) {
+      if (last['data'] != token) storageData.add(StorageData(type: DataType.token, data: token).toJson());
+    } else if (login != null) {
+      if (last['type'] != DataType.login.name || last['data']['time'] != login['time']) storageData.add(StorageData(type: DataType.login, data: login).toJson());
     }
 
     if (data is List<BaseLog>) {
@@ -275,14 +294,15 @@ class SBCloudAppender implements BaseAppender {
       throw ArgumentError('Invalid data type. Expected List<BaseLog> or User.');
     }
 
-    Storage().addAllList(SESSION_DATA, storageData);
+    Storage().setList(SESSION_DATA, storageData);
   }
 
   void _createTimer() {
     if (timer != null) return;
-    timer = Timer(Duration(seconds: maxTime), () {
-      _send();
+    final seconds = _failures == 0 ? maxTime : min(max(maxTime, 1) << min(_failures, 9), _failureMaxSeconds);
+    timer = Timer(Duration(seconds: seconds), () {
       timer = null;
+      _send();
     });
 
     InnerLog().i('Timer created');
