@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -150,7 +151,7 @@ void main() {
     expect(Shipbook.getSessionHeaders(), isEmpty, reason: 'a silenced login carries no link, and the old session is gone');
   });
 
-  Future<T> withServer<T>(http.Response Function(http.Request request) respond, Future<T> Function() body) => http.runWithClient(
+  Future<T> withServer<T>(FutureOr<http.Response> Function(http.Request request) respond, Future<T> Function() body) => http.runWithClient(
         body,
         () => MockClient((request) async {
           requests.add(request);
@@ -159,15 +160,32 @@ void main() {
         zoneSpecification: ZoneSpecification(print: (self, parent, zone, line) => printed.add(line)),
       );
 
-  http.Response loginOk([String url = sessionUrl]) => http.Response(jsonEncode({'token': 'token', 'sessionUrl': url, 'config': cloudConfig}), 200);
+  http.Response loginOk([String url = sessionUrl, String token = 'token']) => http.Response(jsonEncode({'token': token, 'sessionUrl': url, 'config': cloudConfig}), 200);
 
   http.Response numberedLogin(http.Request request) => loginOk('$sessionUrl/${requests.length}');
 
-  void log(Severity severity) => LogManager().push(Message('message', severity, 'test', null, null, null, 'function', 'file.dart', 1));
+  void log(Severity severity, [String message = 'message']) => LogManager().push(Message(message, severity, 'test', null, null, null, 'function', 'file.dart', 1));
 
   int savedLogs() => Storage().getList(SESSION_DATA)?.where((item) => item['type'] == 'log').length ?? 0;
 
   Iterable<String> paths() => requests.map((request) => request.url.path);
+
+  // An uploaded session as its token or its login's app, its user's id and the messages of its logs.
+  List<Map<String, dynamic>> sessionsOf(http.Request request) => [
+        for (final session in jsonDecode(request.body) as List)
+          {
+            ...session as Map<String, dynamic>,
+            if (session['login'] != null) 'login': session['login']['appId'],
+            if (session['user'] != null) 'user': session['user']['userId'],
+            'logs': [for (final log in session['logs']) log['message'] as String],
+          },
+      ];
+
+  List<Map<String, dynamic>> uploadedSessions() => requests.where((request) => request.url.path.endsWith('sessions/uploadSavedData')).expand(sessionsOf).toList();
+
+  List<String> storedTypes() => [...?Storage().getList(SESSION_DATA)?.map((row) => row['type'] as String)];
+
+  List<String> storedMessages() => [...?Storage().getList(SESSION_DATA)?.where((row) => row['type'] == 'log').map((row) => row['data']['message'] as String)];
 
   void crash() => LogManager().push(SBException.fromError(StateError('crash'), StackTrace.current));
 
@@ -625,6 +643,292 @@ void main() {
         await pumpEventQueue();
         expect(requests, hasLength(3), reason: 'the logout login settles the ended pause, the log does not log in again');
       });
+    });
+  });
+
+  group('an upload the server did not take', () {
+    // Stands in for the server: each upload gets the next answer, a 200 once they run out, and only a 200 keeps the rows.
+    Future<void> withUploads(List<http.Response Function()> answers, Future<void> Function(List<String> arrived) body) {
+      final arrived = <String>[];
+      return withServer((request) {
+        if (!request.url.path.endsWith('sessions/uploadSavedData')) return loginOk();
+        final response = answers.isEmpty ? http.Response('', 200) : answers.removeAt(0)();
+        if (response.statusCode == 200) arrived.addAll(sessionsOf(request).expand((session) => session['logs'] as List<String>));
+        return response;
+      }, () => body(arrived));
+    }
+
+    for (final (name, answer) in <(String, http.Response Function())>[
+      ('answered 500', () => http.Response('', 500)),
+      ('answered 502 with Retry-After', () => http.Response('', 502, headers: {'retry-after': '120'})),
+      ('that got no answer', () => throw http.ClientException('Connection failed')),
+    ]) {
+      test('an upload $name stays on the device, is sent again and arrives once', () async {
+        await withUploads([answer], (arrived) async {
+          await Shipbook.start('appId', 'appKey');
+          log(Severity.Error, 'in the failed upload');
+          Shipbook.flush();
+          await pumpEventQueue();
+
+          expect(arrived, isEmpty);
+          expect(storedTypes(), ['token', 'log']);
+          expect(storedMessages(), ['in the failed upload']);
+          expect(SessionManager().stopped, isFalse);
+
+          log(Severity.Error, 'next');
+          Shipbook.flush();
+          await pumpEventQueue();
+          Shipbook.flush();
+          await pumpEventQueue();
+
+          expect(arrived, ['in the failed upload', 'next']);
+        });
+
+        expect(paths(), ['/v2/auth/loginSdk', '/v2/sessions/uploadSavedData', '/v2/sessions/uploadSavedData']);
+        expect(uploadedSessions().last, {'token': 'token', 'logs': ['in the failed upload', 'next']});
+        expect(Storage().getListSize(SESSION_DATA), 0);
+        expect(SessionManager().token, 'token');
+      });
+    }
+
+    for (final status in [403, 404]) {
+      test('an upload answered $status is dropped, as before: it would be refused again', () async {
+        await withUploads([() => http.Response('', status)], (arrived) async {
+          await Shipbook.start('appId', 'appKey');
+          log(Severity.Error, 'in the refused upload');
+          Shipbook.flush();
+          await pumpEventQueue();
+
+          expect(Storage().getListSize(SESSION_DATA), 0);
+
+          log(Severity.Error, 'next');
+          Shipbook.flush();
+          await pumpEventQueue();
+
+          expect(arrived, ['next']);
+        });
+      });
+    }
+
+    test('an upload whose token expired and could not be refreshed stays on the device', () async {
+      await withServer(
+        (request) => switch (request.url.pathSegments.last) {
+          'loginSdk' => loginOk(),
+          'uploadSavedData' => http.Response('', 401, reasonPhrase: 'TokenExpired'),
+          _ => http.Response('', 500),
+        },
+        () async {
+          await Shipbook.start('appId', 'appKey');
+          log(Severity.Error, 'kept');
+          Shipbook.flush();
+          await pumpEventQueue();
+        },
+      );
+
+      expect(paths(), ['/v2/auth/loginSdk', '/v2/sessions/uploadSavedData', '/v2/auth/refreshSdkToken']);
+      expect(SessionManager().token, isNull);
+      expect(storedTypes(), ['token', 'log']);
+      expect(storedMessages(), ['kept']);
+    });
+
+    test('a failed upload is tried again by the timer after a wait that doubles up to 300 seconds, and an OK answer resets the wait', () async {
+      await withServer((request) => loginOk(), () => Shipbook.start('appId', 'appKey'));
+
+      fakeAsync((async) {
+        var connected = false;
+        final tries = <int>[];
+        final arrived = <String>[];
+        void write(String message) => withServer((request) {
+              tries.add(async.elapsed.inSeconds);
+              if (!connected) throw http.ClientException('Connection failed');
+              arrived.addAll(sessionsOf(request).expand((session) => session['logs'] as List<String>));
+              return http.Response('', 200);
+            }, () async => log(Severity.Error, message));
+
+        write('kept');
+        async.elapse(const Duration(seconds: 1300));
+
+        expect(tries, [5, 15, 35, 75, 155, 315, 615, 915, 1215], reason: 'maxTime is 5: the first try, then waits of 10, 20, 40, 80, 160 and 300 seconds');
+        expect(storedMessages(), ['kept']);
+
+        connected = true;
+        async.elapse(const Duration(seconds: 300));
+
+        expect(tries.last, 1515);
+        expect(arrived, ['kept']);
+        expect(Storage().getListSize(SESSION_DATA), 0);
+
+        write('next');
+        async.elapse(const Duration(seconds: 5));
+
+        expect(tries.last, 1600 + 5, reason: 'written at 1600, and sent after maxTime again');
+        expect(arrived, ['kept', 'next']);
+      });
+    });
+
+    test('a batch kept while the server is busy goes up on the timer once the back-off ends, with no new row to start it', () async {
+      await withServer((request) => loginOk(), () => Shipbook.start('appId', 'appKey'));
+      requests.clear();
+
+      fakeAsync((async) {
+        var busy = true;
+        withServer((request) => busy ? http.Response('', 503, headers: {'retry-after': '120'}) : http.Response('', 200), () async => log(Severity.Error, 'kept'));
+        async.elapse(const Duration(seconds: 60));
+
+        expect(requests, hasLength(1), reason: 'while the server is busy the timer asks nothing');
+        expect(storedMessages(), ['kept']);
+
+        busy = false;
+        SessionManager().backoffUntil = DateTime.now().subtract(const Duration(seconds: 1));
+        async.elapse(const Duration(seconds: 10));
+
+        expect(uploadedSessions().last, {'token': 'token', 'logs': ['kept']});
+        expect(Storage().getListSize(SESSION_DATA), 0);
+      });
+    });
+
+    test('storage that passed its limit is emptied, and the next row is saved with its token', () async {
+      await withServer((request) => loginOk(), () async {
+        await Shipbook.start('appId', 'appKey');
+        log(Severity.Error, 'before the limit');
+        Storage().addAllList(SESSION_DATA, List.generate(5000, (_) => {'type': 'log', 'data': {'message': 'old'}}));
+
+        log(Severity.Error, 'after the limit');
+      });
+
+      expect(storedTypes(), ['token', 'log']);
+      expect(storedMessages(), ['after the limit']);
+    });
+  });
+
+  group('a row written before its token arrives', () {
+    test('a log and a user written while the login is out are uploaded under the session\'s token, not as a session of their own', () async {
+      final login = Completer<http.Response>();
+      await withServer((request) => request.url.path.endsWith('auth/loginSdk') ? login.future : http.Response('', 200), () async {
+        final started = Shipbook.start('appId', 'appKey');
+        await pumpEventQueue();
+        expect(paths(), ['/v2/auth/loginSdk'], reason: 'the login is out');
+
+        log(Severity.Error, 'while the login is out');
+        Shipbook.registerUser('user');
+        await pumpEventQueue();
+        expect(storedTypes(), ['login', 'log', 'user'], reason: 'on the device at once, where an app that ends now still finds it');
+
+        login.complete(loginOk());
+        expect(await started, sessionUrl);
+        Shipbook.flush();
+        await pumpEventQueue();
+      });
+
+      expect(uploadedSessions(), [
+        {'token': 'token', 'user': 'user', 'logs': ['while the login is out']}
+      ]);
+      expect(Storage().getListSize(SESSION_DATA), 0);
+    });
+
+    test('what was written while a slow login was out goes up by itself once the login answers', () async {
+      final fast = jsonDecode(defaultConfig);
+      fast['appenders'][1]['config']['maxTime'] = 0;
+      await seedConfig(jsonEncode(fast));
+      final login = Completer<http.Response>();
+      await withServer((request) => request.url.path.endsWith('auth/loginSdk') ? login.future : http.Response('', 200), () async {
+        final started = Shipbook.start('appId', 'appKey');
+        await pumpEventQueue();
+        log(Severity.Error, 'while the login is out');
+        await pumpEventQueue();
+        expect(paths(), ['/v2/auth/loginSdk'], reason: 'the timer of the log has passed, and with no token nothing was sent');
+
+        login.complete(http.Response(jsonEncode({'token': 'token', 'sessionUrl': sessionUrl, 'config': fast}), 200));
+        await started;
+        await pumpEventQueue();
+      });
+
+      expect(paths(), ['/v2/auth/loginSdk', '/v2/sessions/uploadSavedData']);
+      expect(uploadedSessions(), [
+        {'token': 'token', 'logs': ['while the login is out']}
+      ]);
+    });
+
+    test('a start with no connection still saves with its login, and the next start uploads it as the session it was', () async {
+      final login = Completer<http.Response>();
+      await withServer((request) => login.isCompleted ? loginOk() : login.future, () async {
+        final started = Shipbook.start('appId', 'appKey');
+        await pumpEventQueue();
+        log(Severity.Error, 'while the login is out');
+        login.completeError(http.ClientException('Connection failed'));
+        expect(await started, isNull);
+        log(Severity.Error, 'after the login failed');
+
+        expect(storedTypes(), ['login', 'log', 'log']);
+        expect(storedMessages(), ['while the login is out', 'after the login failed']);
+        expect(paths(), ['/v2/auth/loginSdk']);
+
+        // The next run of the app: nothing of this one is left in memory.
+        LogManager().clear();
+        SessionManager().isInLoginRequest = false;
+        await SessionManager().login('appId', 'appKey');
+        Shipbook.flush();
+        await pumpEventQueue();
+      });
+
+      expect(uploadedSessions(), [
+        {'login': 'appId', 'logs': ['while the login is out', 'after the login failed']}
+      ]);
+    });
+
+    for (final (name, answer, token, stored, uploaded) in [
+      ('is uploaded under the new token', http.Response(jsonEncode({'token': 'token2'}), 200), 'token2', <String>[], [{'token': 'token2', 'logs': ['during the refresh']}]),
+      ('that fails stays saved with its login, as before', http.Response('', 500), null, ['login', 'log'], <Map<String, dynamic>>[]),
+    ]) {
+      test('a log written during a token refresh $name', () async {
+        final refresh = Completer<http.Response>();
+        await withServer(
+          (request) => switch (request.url.pathSegments.last) {
+            'loginSdk' => loginOk(),
+            'refreshSdkToken' => refresh.future,
+            _ => http.Response('', 200),
+          },
+          () async {
+            await Shipbook.start('appId', 'appKey');
+            final refreshed = SessionManager().refreshToken();
+            log(Severity.Error, 'during the refresh');
+            expect(storedTypes(), ['login', 'log']);
+
+            refresh.complete(answer);
+            expect(await refreshed, token != null);
+            Shipbook.flush();
+            await pumpEventQueue();
+          },
+        );
+
+        expect(SessionManager().token, token);
+        expect(storedTypes(), stored);
+        expect(uploadedSessions(), uploaded);
+      });
+    }
+
+    test('a log written after a logout, before the new login answers, goes to the new session and not to the one before', () async {
+      final second = Completer<http.Response>();
+      await withServer(
+        (request) => !request.url.path.endsWith('auth/loginSdk') ? http.Response('', 200) : requests.length == 1 ? loginOk(sessionUrl, 'token1') : second.future,
+        () async {
+          await Shipbook.start('appId', 'appKey');
+          log(Severity.Error, 'before the logout');
+          Shipbook.logout();
+          await pumpEventQueue();
+          log(Severity.Error, 'after the logout');
+
+          second.complete(loginOk(sessionUrl, 'token2'));
+          await pumpEventQueue();
+          Shipbook.flush();
+          await pumpEventQueue();
+        },
+      );
+
+      expect(uploadedSessions(), [
+        {'token': 'token1', 'logs': ['before the logout']},
+        {'token': 'token2', 'logs': ['after the logout']}
+      ]);
     });
   });
 }

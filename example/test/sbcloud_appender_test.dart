@@ -42,7 +42,7 @@ void main() async {
 
       cloudAppender.saveToStorage(logs);
 
-      final sessionsData = cloudAppender.loadSessionData();
+      final sessionsData = cloudAppender.loadSessionData(Storage().getList(SESSION_DATA)!);
       expect(sessionsData.length, 1);
       final sessionData = sessionsData[0];
       expect(sessionData.token, token);
