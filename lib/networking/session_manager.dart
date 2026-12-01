@@ -69,6 +69,7 @@ class SessionManager {
   String? appKey;
 
   bool isInLoginRequest = false;
+  bool loginDue = false;
   DateTime? pausedUntil;
   DateTime? backoffUntil;
 
@@ -188,10 +189,12 @@ class SessionManager {
     InnerLog().w('backing off until ${until.toUtc().toIso8601String()}: the server answered $status');
   }
 
-  void loginAfterStop() {
-    if (stopped || (pausedUntil == null && backoffUntil == null)) return;
+  // A login is due after a pause, a back-off or a failed token refresh; the first log or send runs it, once.
+  void loginIfDue() {
+    if (stopped || (pausedUntil == null && backoffUntil == null && !loginDue)) return;
     pausedUntil = null;
     backoffUntil = null;
+    loginDue = false;
     if (token == null) innerLogin();
   }
 
@@ -213,14 +216,26 @@ class SessionManager {
       "appKey": loginObj!.appKey,
     };
     token = null;
-    var resp = await ConnectionClient.request("auth/refreshSdkToken", refresh, HttpMethod.post);
-    if (resp.statusCode >= 200 && resp.statusCode < 300) {
-      var json = jsonDecode(resp.body);
-      token = json['token'];
-      return true;
-    } else {
-      return false;
+    try {
+      var resp = await ConnectionClient.request("auth/refreshSdkToken", refresh, HttpMethod.post);
+      if (resp.statusCode >= 200 && resp.statusCode < 300) {
+        var json = jsonDecode(resp.body);
+        token = json['token'];
+        return true;
+      }
+      if (resp.statusCode >= 400 && resp.statusCode < 500 && !stopped) {
+        // 4xx on refreshSdkToken = integration error (app deleted, wrong appKey), as on loginSdk. A fresh login won't help.
+        InnerLog().e('refreshSdkToken rejected with ${resp.statusCode} — check appId/appKey. Will not retry. body: ${resp.body}');
+        return false;
+      }
+      // the pause or back-off line already says what the server answered
+      if (!stopped) InnerLog().e('refreshSdkToken failed with ${resp.statusCode}');
+    } catch (e) {
+      InnerLog().e('there was an error with the refresh request: $e');
     }
+    // The token is gone and the failure may pass: the next log or send starts a fresh login.
+    loginDue = true;
+    return false;
   }
 
   String? getUUID() {

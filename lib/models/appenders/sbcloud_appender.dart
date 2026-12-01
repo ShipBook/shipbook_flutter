@@ -116,7 +116,7 @@ class SBCloudAppender implements BaseAppender {
   @override
   Future<void> push(log) async {
     if (SessionManager().paused) return;
-    SessionManager().loginAfterStop();
+    SessionManager().loginIfDue();
 
     if (log.type == LogType.message) {
       await _pushMessage(log as Message);
@@ -173,6 +173,9 @@ class SBCloudAppender implements BaseAppender {
       timer!.cancel();
       timer = null;
     }
+
+    // Also runs a login that is due. Nothing sends when it ends, so what is saved goes up on a later send.
+    SessionManager().loginIfDue();
 
     // while nothing can be sent the saved logs stay untouched (loadSessionData would empty the storage)
     if (SessionManager().token == null || SessionManager().stopped) return;

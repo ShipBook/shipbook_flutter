@@ -59,6 +59,7 @@ void main() {
     SessionManager().pausedUntil = null;
     SessionManager().backoffUntil = null;
     SessionManager().isInLoginRequest = false;
+    SessionManager().loginDue = false;
     SharedPreferences.setMockInitialValues({});
     await Storage().initialized;
     for (final key in ['config', 'pause', SESSION_DATA]) {
@@ -488,6 +489,88 @@ void main() {
       expect(SessionManager().backoffUntil, isNull);
       expect(savedLogs(), 3, reason: 'the log from during the back-off is still there');
       expect(Storage().getString('pause'), isNull);
+    });
+  });
+
+  group('a token refresh that failed', () {
+    Future<void> withRefreshAnswered(http.Response Function() answer, Future<void> Function() body) =>
+        withServer((request) => request.url.path.endsWith('auth/refreshSdkToken') ? answer() : loginOk(), body);
+
+    for (final (name, answer) in <(String, http.Response Function())>[
+      ('with a network error', () => throw http.ClientException('no network')),
+      ('answered 500', () => http.Response('', 500)),
+    ]) {
+      test('$name: the next log logs in again and is uploaded', () async {
+        await withRefreshAnswered(answer, () async {
+          await Shipbook.start('appId', 'appKey');
+
+          expect(await SessionManager().refreshToken(), isFalse);
+          expect(SessionManager().token, isNull);
+          log(Severity.Error);
+          await pumpEventQueue();
+          Shipbook.flush();
+          await pumpEventQueue();
+        });
+
+        expect(paths(), ['/v2/auth/loginSdk', '/v2/auth/refreshSdkToken', '/v2/auth/loginSdk', '/v2/sessions/uploadSavedData']);
+        expect(SessionManager().token, 'token');
+        expect((jsonDecode(requests.last.body) as List).expand((session) => session['logs'] as List), hasLength(1));
+      });
+
+      test('$name: a flush logs in again too, and what was saved before goes up on the next one', () async {
+        await withRefreshAnswered(answer, () async {
+          await Shipbook.start('appId', 'appKey');
+          log(Severity.Error);
+          expect(await SessionManager().refreshToken(), isFalse);
+
+          Shipbook.flush();
+          await pumpEventQueue();
+          Shipbook.flush();
+          await pumpEventQueue();
+        });
+
+        expect(paths(), ['/v2/auth/loginSdk', '/v2/auth/refreshSdkToken', '/v2/auth/loginSdk', '/v2/sessions/uploadSavedData']);
+        expect(savedLogs(), 0);
+      });
+    }
+
+    test('answered 401 is an integration error: nothing logs in again, and logs wait in storage', () async {
+      Shipbook.enableInnerLog(true);
+      await withRefreshAnswered(() => http.Response('', 401, headers: {'retry-after': '120'}), () async {
+        await Shipbook.start('appId', 'appKey');
+
+        expect(await SessionManager().refreshToken(), isFalse);
+        log(Severity.Error);
+        await pumpEventQueue();
+        Shipbook.flush();
+        await pumpEventQueue();
+      });
+
+      expect(paths(), ['/v2/auth/loginSdk', '/v2/auth/refreshSdkToken']);
+      expect(savedLogs(), 1);
+      expect(printed, contains(contains('refreshSdkToken rejected with 401')));
+    });
+
+    test('answered 503 backs off, and the first log afterwards logs in again', () async {
+      Shipbook.enableInnerLog(true);
+      await withRefreshAnswered(() => http.Response('', 503), () async {
+        await Shipbook.start('appId', 'appKey');
+
+        expect(await SessionManager().refreshToken(), isFalse);
+        log(Severity.Error);
+        Shipbook.flush();
+        await pumpEventQueue();
+        expect(paths(), ['/v2/auth/loginSdk', '/v2/auth/refreshSdkToken']);
+
+        SessionManager().backoffUntil = DateTime.now().subtract(const Duration(seconds: 1));
+        log(Severity.Error);
+        await pumpEventQueue();
+      });
+
+      expect(paths(), ['/v2/auth/loginSdk', '/v2/auth/refreshSdkToken', '/v2/auth/loginSdk']);
+      expect(SessionManager().token, 'token');
+      expect(savedLogs(), 2);
+      expect(printed, isNot(contains(contains('refreshSdkToken rejected'))));
     });
   });
 
