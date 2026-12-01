@@ -274,12 +274,174 @@ void main() {
       SessionManager().token = 'token';
 
       final response = await withServer(
-        (request) => requests.length == 1 ? http.Response('', 401, reasonPhrase: 'TokenExpired', headers: {'x-shipbook-pause': '120'}) : loginOk(),
+        (request) => requests.length == 1 ? http.Response(jsonEncode({'name': 'TokenExpired', 'message': 'Token Expired'}), 401, headers: {'x-shipbook-pause': '120'}) : loginOk(),
         () => ConnectionClient.request('sessions/uploadSavedData', '[]', HttpMethod.post),
       );
 
       expect(response.statusCode, 401);
       expect(paths(), ['/v2/sessions/uploadSavedData']);
+    });
+  });
+
+  group('an expired token', () {
+    // What the server answers: the name is in the body only. The reason phrase is HTTP's own, and missing over HTTP/2.
+    http.Response unauthorized(String name, String message, [String? reasonPhrase = 'Unauthorized']) =>
+        http.Response(jsonEncode({'name': name, 'message': message}), 401, reasonPhrase: reasonPhrase);
+    http.Response tokenExpired([String? reasonPhrase = 'Unauthorized']) => unauthorized('TokenExpired', 'Token Expired', reasonPhrase);
+    http.Response refreshed() => http.Response(jsonEncode({'token': 'refreshed'}), 200);
+
+    Iterable<String?> sentTokens() => requests.map((request) => request.headers['Authorization']);
+
+    void signedIn() {
+      SessionManager().appId = 'appId';
+      SessionManager().loginObj = Login('appId', 'appKey');
+      SessionManager().token = 'token';
+    }
+
+    for (final (protocol, reasonPhrase) in [('HTTP/1.1', 'Unauthorized'), ('HTTP/2', null)]) {
+      test('over $protocol is refreshed, and the request is sent again with the new token', () async {
+        signedIn();
+
+        final response = await withServer(
+          (request) => switch (requests.length) { 1 => tokenExpired(reasonPhrase), 2 => refreshed(), _ => http.Response('{}', 200) },
+          () => ConnectionClient.request('sessions/uploadSavedData', '[{"logs":[]}]', HttpMethod.post),
+        );
+
+        expect(response.statusCode, 200);
+        expect(paths(), ['/v2/sessions/uploadSavedData', '/v2/auth/refreshSdkToken', '/v2/sessions/uploadSavedData']);
+        expect(jsonDecode(requests[1].body), {'token': 'token', 'appKey': 'appKey'});
+        expect(sentTokens(), ['Bearer token', null, 'Bearer refreshed']);
+        expect(requests[2].method, 'POST');
+        expect(requests[2].body, '[{"logs":[]}]');
+        expect(SessionManager().token, 'refreshed');
+      });
+    }
+
+    test('whose refresh fails hands the caller the 401 with its body', () async {
+      signedIn();
+
+      final response = await withServer(
+        (request) => requests.length == 1 ? tokenExpired() : http.Response('', 500),
+        () => ConnectionClient.request('sessions/uploadSavedData', '[]', HttpMethod.post),
+      );
+
+      expect(response.statusCode, 401);
+      expect(jsonDecode(response.body), {'name': 'TokenExpired', 'message': 'Token Expired'});
+      expect(paths(), ['/v2/sessions/uploadSavedData', '/v2/auth/refreshSdkToken']);
+    });
+
+    for (final (what, answer) in [
+      ('names another error', unauthorized('AuthError', 'Unauthorized')),
+      ('is not JSON', http.Response('<html>Unauthorized</html>', 401)),
+      ('is empty', http.Response('', 401)),
+      ('is JSON null', http.Response('null', 401)),
+      ('is a JSON list', http.Response('["TokenExpired"]', 401)),
+    ]) {
+      test('is the only 401 refreshed: one whose body $what is handed to the caller', () async {
+        signedIn();
+
+        final response = await withServer((request) => answer, () => ConnectionClient.request('sessions/uploadSavedData', '[]', HttpMethod.post));
+
+        expect(response.statusCode, 401);
+        expect(response.body, answer.body);
+        expect(paths(), ['/v2/sessions/uploadSavedData']);
+        expect(SessionManager().token, 'token');
+      });
+    }
+
+    test('named by another status is not refreshed', () async {
+      signedIn();
+
+      final response = await withServer(
+        (request) => http.Response(jsonEncode({'name': 'TokenExpired'}), 403),
+        () => ConnectionClient.request('sessions/uploadSavedData', '[]', HttpMethod.post),
+      );
+
+      expect(response.statusCode, 403);
+      expect(paths(), ['/v2/sessions/uploadSavedData']);
+    });
+
+    group('never loops:', () {
+      // Fails the test instead of hanging it, should a change bring a loop back.
+      http.Response alwaysExpired(http.Request request) {
+        if (requests.length > 20) throw StateError('the refresh is looping');
+        return request.url.path.endsWith('auth/refreshSdkToken') ? refreshed() : tokenExpired();
+      }
+
+      test('a request still answered TokenExpired after the refresh is sent twice, not again', () async {
+        signedIn();
+
+        final response = await withServer(alwaysExpired, () => ConnectionClient.request('sessions/uploadSavedData', '[]', HttpMethod.post));
+
+        expect(response.statusCode, 401);
+        expect(paths(), ['/v2/sessions/uploadSavedData', '/v2/auth/refreshSdkToken', '/v2/sessions/uploadSavedData']);
+      });
+
+      test("the refresh's own request answered TokenExpired is not refreshed", () async {
+        signedIn();
+
+        final response = await withServer(
+          (request) {
+            if (requests.length > 20) throw StateError('the refresh is looping');
+            return tokenExpired();
+          },
+          () => ConnectionClient.request('sessions/uploadSavedData', '[]', HttpMethod.post),
+        );
+
+        expect(response.statusCode, 401);
+        expect(paths(), ['/v2/sessions/uploadSavedData', '/v2/auth/refreshSdkToken']);
+      });
+
+      test('the next expired token is refreshed again', () async {
+        signedIn();
+
+        await withServer(
+          (request) {
+            if (request.url.path.endsWith('auth/refreshSdkToken')) return refreshed();
+            return request.headers['Authorization'] == 'Bearer refreshed' ? http.Response('{}', 200) : tokenExpired();
+          },
+          () async {
+            final first = await ConnectionClient.request('sessions/uploadSavedData', '[]', HttpMethod.post);
+            SessionManager().token = 'expired again';
+            final second = await ConnectionClient.request('sessions/uploadSavedData', '[]', HttpMethod.post);
+
+            expect([first.statusCode, second.statusCode], [200, 200]);
+          },
+        );
+
+        expect(paths().where((path) => path.endsWith('auth/refreshSdkToken')), hasLength(2));
+        expect(sentTokens(), ['Bearer token', null, 'Bearer refreshed', 'Bearer expired again', null, 'Bearer refreshed']);
+      });
+    });
+
+    test('refuses an upload: it is sent again with the refreshed token, nothing is lost, and the session carries on', () async {
+      await withServer(
+        (request) {
+          if (request.url.path.endsWith('auth/loginSdk')) return loginOk();
+          if (request.url.path.endsWith('auth/refreshSdkToken')) return refreshed();
+          return request.headers['Authorization'] == 'Bearer token' ? tokenExpired() : http.Response('{}', 200);
+        },
+        () async {
+          await Shipbook.start('appId', 'appKey');
+          log(Severity.Error);
+          Shipbook.flush();
+          await pumpEventQueue();
+
+          expect(paths(), ['/v2/auth/loginSdk', '/v2/sessions/uploadSavedData', '/v2/auth/refreshSdkToken', '/v2/sessions/uploadSavedData']);
+          expect(jsonDecode(requests[2].body), {'token': 'token', 'appKey': 'appKey'});
+          expect(requests[3].headers['Authorization'], 'Bearer refreshed');
+          expect(requests[3].body, requests[1].body);
+          expect(jsonDecode(requests[3].body)[0]['logs'], hasLength(1));
+          expect(savedLogs(), 0);
+
+          log(Severity.Error);
+          Shipbook.flush();
+          await pumpEventQueue();
+
+          expect(paths().skip(4), ['/v2/sessions/uploadSavedData']);
+          expect(requests[4].headers['Authorization'], 'Bearer refreshed');
+        },
+      );
     });
   });
 
