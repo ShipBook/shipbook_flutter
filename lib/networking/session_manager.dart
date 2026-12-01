@@ -69,6 +69,8 @@ class SessionManager {
   String? appKey;
 
   bool isInLoginRequest = false;
+  // Set by a login answered 5xx or not answered; the cloud appender's send tries it again, as on iOS.
+  bool loginFailed = false;
   DateTime? pausedUntil;
   DateTime? backoffUntil;
 
@@ -117,6 +119,7 @@ class SessionManager {
     if (isInLoginRequest || loginObj == null) return null;
 
     isInLoginRequest = true;
+    loginFailed = false;
     token = null;
     sessionLink = null;
     try {
@@ -147,6 +150,7 @@ class SessionManager {
         InnerLog().e('loginSdk rejected with ${resp.statusCode} — check appId/appKey. Will not retry. body: ${resp.body}');
         return null;
       } else {
+        loginFailed = true;
         InnerLog().e('didn\'t succeed to log');
         var text = resp.body;
         if (text.isNotEmpty) {
@@ -155,6 +159,8 @@ class SessionManager {
         return null;
       }
     } catch (e) {
+      isInLoginRequest = false;
+      loginFailed = true;
       InnerLog().e('there was an error with the request: $e');
     }
     return null;
