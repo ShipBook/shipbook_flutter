@@ -174,6 +174,9 @@ class SBCloudAppender implements BaseAppender {
       timer = null;
     }
 
+    // Here and not on every log, so an outage costs one login per maxTime.
+    if (SessionManager().token == null && SessionManager().loginFailed) await SessionManager().innerLogin();
+
     // while nothing can be sent the saved logs stay untouched (loadSessionData would empty the storage)
     if (SessionManager().token == null || SessionManager().stopped) return;
 

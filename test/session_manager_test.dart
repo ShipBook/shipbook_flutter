@@ -59,6 +59,7 @@ void main() {
     SessionManager().pausedUntil = null;
     SessionManager().backoffUntil = null;
     SessionManager().isInLoginRequest = false;
+    SessionManager().loginFailed = false;
     SharedPreferences.setMockInitialValues({});
     await Storage().initialized;
     for (final key in ['config', 'pause', SESSION_DATA]) {
@@ -563,6 +564,105 @@ void main() {
         expect(paths(), ['/v2/auth/loginSdk']);
         expect(SessionManager().paused, isFalse);
         expect(Storage().getString('pause'), isNull);
+      });
+    }
+  });
+
+  group('a login that failed for a reason that may pass', () {
+    // Real time: the login waits on platform channels, which fakeAsync does not run.
+    const maxTime = Duration(seconds: 1);
+    const fastConfig = '''
+      {
+        "appenders": [ { "type": "SBCloudAppender", "name": "cloud", "config": { "maxTime": 1, "flushSeverity": "Warning" } } ],
+        "loggers": [ { "name": "", "severity": "Verbose", "appenderRef": "cloud" } ]
+      }
+    ''';
+    final failures = <(String, http.Response Function())>[
+      ('answered 500', () => http.Response('', 500)),
+      ('failed with a network error', () => throw http.ClientException('Connection failed')),
+    ];
+    int logins() => paths().where((path) => path.endsWith('auth/loginSdk')).length;
+    int uploadedLogs() => requests
+        .where((request) => request.url.path.endsWith('sessions/uploadSavedData'))
+        .expand((request) => jsonDecode(request.body) as List)
+        .expand((session) => session['logs'] as List)
+        .length;
+    Future<void> wait(Duration duration) async {
+      await Future<void>.delayed(duration);
+      await pumpEventQueue();
+    }
+
+    setUp(() => seedConfig(fastConfig));
+
+    for (final (name, failure) in failures) {
+      test('at start, $name: the cloud appender\'s timer logs in again and the logs are uploaded', () async {
+        var down = true;
+        await withServer((request) => down ? failure() : request.url.path.endsWith('auth/loginSdk') ? loginOk() : http.Response('', 200), () async {
+          expect(await Shipbook.start('appId', 'appKey'), isNull);
+          down = false;
+          log(Severity.Error);
+          log(Severity.Error);
+          await pumpEventQueue();
+          expect(logins(), 1, reason: 'a log does not log in');
+
+          await wait(maxTime + const Duration(milliseconds: 200));
+        });
+
+        expect(paths(), ['/v2/auth/loginSdk', '/v2/auth/loginSdk', '/v2/sessions/uploadSavedData']);
+        expect(uploadedLogs(), 2);
+        expect(SessionManager().token, 'token');
+      });
+
+      test('$name for seconds: at most one login per maxTime while logs are written, not one per log', () async {
+        var down = true;
+        final outage = Stopwatch();
+        await withServer((request) => down ? failure() : request.url.path.endsWith('auth/loginSdk') ? loginOk() : http.Response('', 200), () async {
+          await Shipbook.start('appId', 'appKey');
+          outage.start();
+          for (var i = 0; i < 40; i++) {
+            log(Severity.Error);
+            log(Severity.Error);
+            await wait(const Duration(milliseconds: 100));
+          }
+          outage.stop();
+          expect(logins(), inInclusiveRange(1 + 2, 1 + outage.elapsed.inSeconds ~/ maxTime.inSeconds), reason: '80 logs in ${outage.elapsed}');
+
+          down = false;
+          final during = logins();
+          log(Severity.Error);
+          await wait(maxTime + const Duration(milliseconds: 200));
+          expect(logins(), during + 1);
+        });
+
+        expect(uploadedLogs(), 81);
+      });
+    }
+
+    test('while no log is written nothing logs in', () async {
+      await withServer((request) => http.Response('', 500), () async {
+        await Shipbook.start('appId', 'appKey');
+        log(Severity.Error);
+        await wait(maxTime + const Duration(milliseconds: 200));
+        await wait(maxTime * 3);
+      });
+
+      expect(paths(), ['/v2/auth/loginSdk', '/v2/auth/loginSdk']);
+      expect(savedLogs(), 1);
+    });
+
+    for (final status in [401, 404]) {
+      test('a login answered $status is not tried again', () async {
+        await withServer((request) => http.Response('', status), () async {
+          await Shipbook.start('appId', 'appKey');
+          log(Severity.Error);
+          await wait(maxTime + const Duration(milliseconds: 200));
+          log(Severity.Error);
+          Shipbook.flush();
+          await wait(maxTime + const Duration(milliseconds: 200));
+        });
+
+        expect(paths(), ['/v2/auth/loginSdk']);
+        expect(savedLogs(), 2);
       });
     }
   });
