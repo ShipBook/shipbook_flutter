@@ -174,7 +174,7 @@ class SBCloudAppender implements BaseAppender {
       timer = null;
     }
 
-    // Also runs a login that is due. Nothing sends when it ends, so what is saved goes up on a later send.
+    // Also runs a login that is due; what is saved goes up on a send after it.
     SessionManager().loginIfDue();
 
     // while nothing can be sent the saved logs stay untouched (loadSessionData would empty the storage)
