@@ -11,6 +11,7 @@ enum HttpMethod { get, post, put, delete }
 class ConnectionClient {
   // ignore: non_constant_identifier_names
   static var BASE_URL = "https://api.shipbook.io/v2/";
+  static var _refreshing = false;
 
   static Future<Response> request(String url, [Object? body, HttpMethod method = HttpMethod.get]) async {
     if (SessionManager().stopped) return Response('', 429);
@@ -56,11 +57,21 @@ class ConnectionClient {
       SessionManager().backOff(int.tryParse(resp.headers['retry-after'] ?? '', radix: 10) ?? 0, resp.statusCode);
     }
 
-    if (resp.statusCode == 401 && resp.reasonPhrase == 'TokenExpired') { // call refresh token
-      if (! await SessionManager().refreshToken())  return resp;
-      resp = await request(url, body, method);
+    if (resp.statusCode != 401 || _refreshing) return resp;
+    // The server names the error in the body only: a 401's reason phrase is "Unauthorized", or missing over HTTP/2.
+    Object? error;
+    try {
+      error = jsonDecode(resp.body);
+    } catch (_) {}
+    if (error is! Map || error['name'] != 'TokenExpired') return resp;
+
+    // Set until the second answer: one that is TokenExpired again, or the refresh's own request answered so, must not loop.
+    _refreshing = true;
+    try {
+      return await SessionManager().refreshToken() ? await request(url, body, method) : resp;
+    } finally {
+      _refreshing = false;
     }
-    return resp;    
   }
 
   static bool isOk(Response resp) {
