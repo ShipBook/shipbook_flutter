@@ -8,6 +8,7 @@ import '../exception_manager.dart';
 import '../log_manager.dart';
 import '../models/common_types.dart';
 import '../storage.dart';
+import '../vital_manager.dart';
 
 import '../models/user.dart';
 
@@ -167,6 +168,7 @@ class SessionManager {
     } else {
       EventManager().removeAppState();
     }
+    VitalManager().countFrames(config.monitoring?.chosen ?? false);
 
     LogManager().config(config);
   }

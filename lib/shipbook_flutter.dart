@@ -8,6 +8,7 @@ import 'models/message.dart';
 import 'models/appenders/base_appender.dart';
 import 'models/common_types.dart';
 import 'storage.dart';
+import 'vital_manager.dart';
 
 import 'networking/session_manager.dart';
 
@@ -52,6 +53,7 @@ class Shipbook {
   }
 
   static void screen(String name) {
+    VitalManager().pushFrames();
     final event = ScreenEvent(name);
     LogManager().push(event);
   }

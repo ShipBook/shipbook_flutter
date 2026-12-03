@@ -7,6 +7,7 @@ class ConfigResponse {
   List<AppenderResponse> appenders = [];
   List<LoggerResponse> loggers = [];
   RootResponse? root;
+  MonitoringResponse? monitoring;
 
   ConfigResponse({
     required this.additionalProperties,
@@ -15,6 +16,7 @@ class ConfigResponse {
     required this.appenders,
     required this.loggers,
     this.root,
+    this.monitoring,
   });
 
   // Factory method to create a ConfigResponse from JSON
@@ -32,6 +34,7 @@ class ConfigResponse {
               .toList() ??
           [],
       root: json['root'] != null ? RootResponse.fromJson(json['root']) : null,
+      monitoring: json['monitoring'] != null ? MonitoringResponse.fromJson(json['monitoring']) : null,
     );
   }
 }
@@ -96,6 +99,21 @@ class RootResponse {
     return RootResponse(
       severity: json['severity'],
       appenderRef: json['appenderRef'],
+    );
+  }
+}
+
+class MonitoringResponse {
+  bool chosen;
+
+  MonitoringResponse({
+    required this.chosen,
+  });
+
+  // Anything but true counts as not chosen, so a value added later never makes this SDK capture more.
+  factory MonitoringResponse.fromJson(Json json) {
+    return MonitoringResponse(
+      chosen: json['chosen'] == true,
     );
   }
 }
