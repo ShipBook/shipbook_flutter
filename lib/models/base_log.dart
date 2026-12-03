@@ -4,12 +4,14 @@ import 'app_event.dart';
 import 'exception.dart';
 import 'message.dart';
 import 'screen_event.dart';
+import 'vital_event.dart';
 
 enum LogType {
   message, 
   exception,
   appEvent,
-  screenEvent
+  screenEvent,
+  vitalEvent
 }
 
 class BaseLog {
@@ -46,6 +48,8 @@ class BaseLog {
         return ScreenEvent.fromJson(json);
       case 'appEvent':
         return AppEvent.fromJson(json);
+      case 'vitalEvent':
+        return VitalEvent.fromJson(json);
       default:
         throw Exception('Unknown log type');
     }
